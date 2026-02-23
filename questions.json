@@ -1,0 +1,47 @@
+[
+  {
+    "id": "q1",
+    "question": "How do I create an Azure Storage account with Azure CLI? Give a minimal command sequence.",
+    "expected_keywords": [
+      "az group create",
+      "az storage account create",
+      "resource group"
+    ]
+  },
+  {
+    "id": "q2",
+    "question": "How do I enable system-assigned managed identity on Azure App Service and grant blob data access?",
+    "expected_keywords": [
+      "managed identity",
+      "Storage Blob Data",
+      "role"
+    ]
+  },
+  {
+    "id": "q3",
+    "question": "In ASP.NET Core, when should I choose Minimal APIs over Controllers?",
+    "expected_keywords": [
+      "minimal api",
+      "controller",
+      "asp.net core"
+    ]
+  },
+  {
+    "id": "q4",
+    "question": "How do I bootstrap a new MCP server project in .NET?",
+    "expected_keywords": [
+      "mcp",
+      "dotnet",
+      "server"
+    ]
+  },
+  {
+    "id": "q5",
+    "question": "How do I configure user secrets in an ASP.NET Core app locally?",
+    "expected_keywords": [
+      "user secrets",
+      "dotnet user-secrets",
+      "development"
+    ]
+  }
+]
