@@ -8,11 +8,14 @@ using Microsoft.Extensions.AI;
 internal sealed class HarnessRunner
 {
     private static readonly Regex LearnLinkRegex = new(@"https://learn\.microsoft\.com[^\s)\]>]*", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private const double HeuristicWeight = 0.30;
+    private const double JudgeWeight = 0.70;
 
     private readonly HarnessConfig _config;
     private readonly IChatClient _chatClient;
     private readonly LearnMcpConnection _learn;
     private readonly IReadOnlyList<HarnessQuestion> _questions;
+    private sealed record PairJudgeResult(int DirectScore, int ScriptedScore, string? Notes);
 
     public HarnessRunner(
         HarnessConfig config,
@@ -36,12 +39,16 @@ internal sealed class HarnessRunner
         {
             var direct = directResults[question.Id];
             var scripted = scriptedResults[question.Id];
+            var (scoredDirect, scoredScripted) = await ApplyHybridScoringAsync(question, direct, scripted, cancellationToken);
+            var winner = PickWinner(scoredDirect, scoredScripted);
+            Console.WriteLine(
+                $"[hybrid] {question.Id}: direct(h/j/h)={scoredDirect.HeuristicScore}/{FormatScore(scoredDirect.JudgeScore)}/{scoredDirect.HybridScore}, scripted(h/j/h)={scoredScripted.HeuristicScore}/{FormatScore(scoredScripted.JudgeScore)}/{scoredScripted.HybridScore}, winner={winner}");
             comparisons.Add(new QuestionComparison(
                 QuestionId: question.Id,
                 Question: question.Question,
-                Direct: direct,
-                Scripted: scripted,
-                Winner: PickWinner(direct, scripted)));
+                Direct: scoredDirect,
+                Scripted: scoredScripted,
+                Winner: winner));
         }
 
         return new HarnessReport(
@@ -102,7 +109,7 @@ internal sealed class HarnessRunner
             if (result.Error is null)
             {
                 Console.WriteLine(
-                    $"  -> {result.DurationMs}ms, score={result.HeuristicScore}, links={result.LearnLinkCount}, keywords={result.KeywordCoverage:P0}, tokens(in/out/total)={FormatToken(result.InputTokenCount)}/{FormatToken(result.OutputTokenCount)}/{FormatToken(result.TotalTokenCount)}");
+                    $"  -> {result.DurationMs}ms, heuristic={result.HeuristicScore}, links={result.LearnLinkCount}, keywords={result.KeywordCoverage:P0}, tokens(in/out/total)={FormatToken(result.InputTokenCount)}/{FormatToken(result.OutputTokenCount)}/{FormatToken(result.TotalTokenCount)}");
             }
             else
             {
@@ -184,11 +191,171 @@ internal sealed class HarnessRunner
             KeywordCoverage: keywordCoverage,
             LooksLikeRawToolDump: looksLikeRawToolDump,
             HeuristicScore: score,
+            JudgeScore: null,
+            HybridScore: score,
+            JudgeNotes: null,
             InputTokenCount: usage?.InputTokenCount,
             OutputTokenCount: usage?.OutputTokenCount,
             TotalTokenCount: usage?.TotalTokenCount,
             CachedInputTokenCount: usage?.CachedInputTokenCount,
             ReasoningTokenCount: usage?.ReasoningTokenCount);
+    }
+
+    private async Task<(QuestionRunResult Direct, QuestionRunResult Scripted)> ApplyHybridScoringAsync(
+        HarnessQuestion question,
+        QuestionRunResult direct,
+        QuestionRunResult scripted,
+        CancellationToken cancellationToken)
+    {
+        var judge = await TryJudgePairAsync(question, direct, scripted, cancellationToken);
+        var directHybrid = ComputeHybridScore(direct.HeuristicScore, judge?.DirectScore);
+        var scriptedHybrid = ComputeHybridScore(scripted.HeuristicScore, judge?.ScriptedScore);
+
+        var scoredDirect = direct with
+        {
+            JudgeScore = judge?.DirectScore,
+            HybridScore = directHybrid,
+            JudgeNotes = judge?.Notes
+        };
+
+        var scoredScripted = scripted with
+        {
+            JudgeScore = judge?.ScriptedScore,
+            HybridScore = scriptedHybrid,
+            JudgeNotes = judge?.Notes
+        };
+
+        return (scoredDirect, scoredScripted);
+    }
+
+    private async Task<PairJudgeResult?> TryJudgePairAsync(
+        HarnessQuestion question,
+        QuestionRunResult direct,
+        QuestionRunResult scripted,
+        CancellationToken cancellationToken)
+    {
+        var input = new
+        {
+            question = question.Question,
+            expected_keywords = question.ExpectedKeywords,
+            direct = new
+            {
+                error = direct.Error,
+                response = direct.Response
+            },
+            scripted = new
+            {
+                error = scripted.Error,
+                response = scripted.Response
+            }
+        };
+
+        var userPrompt =
+            "Evaluate the two answers and return only JSON with keys direct_score, scripted_score, notes.\n" +
+            "Scoring guidance: correctness and grounding matter most; penalize hallucinations, raw payload dumps, and missing key details.\n" +
+            "Input:\n" +
+            JsonSerializer.Serialize(input, new JsonSerializerOptions { WriteIndented = true });
+
+        try
+        {
+            var judgeResponse = await _chatClient.GetResponseAsync(
+                [
+                    new ChatMessage(ChatRole.System, HarnessPrompts.HybridJudgeScoring),
+                    new ChatMessage(ChatRole.User, userPrompt)
+                ],
+                null,
+                cancellationToken);
+
+            var parsed = TryParseJudgeResult(judgeResponse.Text);
+            if (parsed is null)
+            {
+                Console.WriteLine("[hybrid] judge parse failed, falling back to heuristic-only score.");
+            }
+
+            return parsed;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[hybrid] judge call failed: {ex.Message}. Falling back to heuristic-only score.");
+            return null;
+        }
+    }
+
+    private static PairJudgeResult? TryParseJudgeResult(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        var json = ExtractJsonObject(text);
+        if (json is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            var direct = TryGetBoundedScore(doc.RootElement, "direct_score");
+            var scripted = TryGetBoundedScore(doc.RootElement, "scripted_score");
+            if (!direct.HasValue || !scripted.HasValue)
+            {
+                return null;
+            }
+
+            var notes = doc.RootElement.TryGetProperty("notes", out var notesElement)
+                        && notesElement.ValueKind == JsonValueKind.String
+                ? notesElement.GetString()
+                : null;
+
+            return new PairJudgeResult(direct.Value, scripted.Value, notes);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static int? TryGetBoundedScore(JsonElement root, string propertyName)
+    {
+        if (!root.TryGetProperty(propertyName, out var value))
+        {
+            return null;
+        }
+
+        int parsed;
+        if (value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var asInt))
+        {
+            parsed = asInt;
+        }
+        else if (value.ValueKind == JsonValueKind.String && int.TryParse(value.GetString(), out var fromString))
+        {
+            parsed = fromString;
+        }
+        else
+        {
+            return null;
+        }
+
+        return Math.Clamp(parsed, 0, 100);
+    }
+
+    private static string? ExtractJsonObject(string text)
+    {
+        var start = text.IndexOf('{');
+        var end = text.LastIndexOf('}');
+        if (start < 0 || end <= start)
+        {
+            return null;
+        }
+
+        return text[start..(end + 1)];
     }
 
     private static UsageDetails? TryExtractUsageDetails(IReadOnlyList<AgentResponseUpdate> updates)
@@ -269,6 +436,17 @@ internal sealed class HarnessRunner
         return Math.Clamp(score, 0, 100);
     }
 
+    private static int ComputeHybridScore(int heuristicScore, int? judgeScore)
+    {
+        if (!judgeScore.HasValue)
+        {
+            return heuristicScore;
+        }
+
+        var blended = (heuristicScore * HeuristicWeight) + (judgeScore.Value * JudgeWeight);
+        return Math.Clamp((int)Math.Round(blended), 0, 100);
+    }
+
     private static string PickWinner(QuestionRunResult direct, QuestionRunResult scripted)
     {
         if (direct.Error is null && scripted.Error is not null)
@@ -277,6 +455,16 @@ internal sealed class HarnessRunner
         }
 
         if (scripted.Error is null && direct.Error is not null)
+        {
+            return scripted.Mode;
+        }
+
+        if (direct.HybridScore > scripted.HybridScore)
+        {
+            return direct.Mode;
+        }
+
+        if (scripted.HybridScore > direct.HybridScore)
         {
             return scripted.Mode;
         }
@@ -334,11 +522,12 @@ internal sealed class HarnessRunner
         sb.AppendLine($"- Direct wins: {report.DirectWins}");
         sb.AppendLine($"- Scripted wins: {report.ScriptedWins}");
         sb.AppendLine($"- Ties: {report.Ties}");
+        sb.AppendLine($"- Scoring: hybrid = {(int)(HeuristicWeight * 100)}% heuristic + {(int)(JudgeWeight * 100)}% LLM judge");
         sb.AppendLine($"- Direct tokens (in/out/total): {report.DirectInputTokens}/{report.DirectOutputTokens}/{report.DirectTotalTokens} (usage reported for {report.DirectUsageReportedCount}/{report.Comparisons.Count} questions)");
         sb.AppendLine($"- Scripted tokens (in/out/total): {report.ScriptedInputTokens}/{report.ScriptedOutputTokens}/{report.ScriptedTotalTokens} (usage reported for {report.ScriptedUsageReportedCount}/{report.Comparisons.Count} questions)");
         sb.AppendLine();
 
-        sb.AppendLine("| Question | Winner | Direct (score/ms/tokens in/out/total) | Scripted (score/ms/tokens in/out/total) |");
+        sb.AppendLine("| Question | Winner | Direct (hybrid[h/j]/ms/tokens in/out/total) | Scripted (hybrid[h/j]/ms/tokens in/out/total) |");
         sb.AppendLine("|---|---|---:|---:|");
         foreach (var row in report.Comparisons)
         {
@@ -347,7 +536,12 @@ internal sealed class HarnessRunner
                 .Append(" | ")
                 .Append(row.Winner)
                 .Append(" | ")
+                .Append(row.Direct.HybridScore)
+                .Append(" [")
                 .Append(row.Direct.HeuristicScore)
+                .Append("/")
+                .Append(FormatScore(row.Direct.JudgeScore))
+                .Append("]")
                 .Append(" / ")
                 .Append(row.Direct.DurationMs)
                 .Append(" / ")
@@ -357,7 +551,12 @@ internal sealed class HarnessRunner
                 .Append("/")
                 .Append(FormatToken(row.Direct.TotalTokenCount))
                 .Append(" | ")
+                .Append(row.Scripted.HybridScore)
+                .Append(" [")
                 .Append(row.Scripted.HeuristicScore)
+                .Append("/")
+                .Append(FormatScore(row.Scripted.JudgeScore))
+                .Append("]")
                 .Append(" / ")
                 .Append(row.Scripted.DurationMs)
                 .Append(" / ")
@@ -391,7 +590,9 @@ internal sealed class HarnessRunner
     private static void AppendModeSection(StringBuilder sb, QuestionRunResult result)
     {
         sb.AppendLine($"- DurationMs: {result.DurationMs}");
-        sb.AppendLine($"- Score: {result.HeuristicScore}");
+        sb.AppendLine($"- HybridScore: {result.HybridScore}");
+        sb.AppendLine($"- HeuristicScore: {result.HeuristicScore}");
+        sb.AppendLine($"- JudgeScore: {FormatScore(result.JudgeScore)}");
         sb.AppendLine($"- KeywordCoverage: {result.KeywordCoverage:P0}");
         sb.AppendLine($"- LearnLinkCount: {result.LearnLinkCount}");
         sb.AppendLine($"- LooksLikeRawToolDump: {result.LooksLikeRawToolDump}");
@@ -400,6 +601,10 @@ internal sealed class HarnessRunner
         sb.AppendLine($"- TotalTokenCount: {FormatToken(result.TotalTokenCount)}");
         sb.AppendLine($"- CachedInputTokenCount: {FormatToken(result.CachedInputTokenCount)}");
         sb.AppendLine($"- ReasoningTokenCount: {FormatToken(result.ReasoningTokenCount)}");
+        if (!string.IsNullOrWhiteSpace(result.JudgeNotes))
+        {
+            sb.AppendLine($"- JudgeNotes: {result.JudgeNotes}");
+        }
 
         if (!string.IsNullOrWhiteSpace(result.Error))
         {
@@ -411,6 +616,8 @@ internal sealed class HarnessRunner
         sb.AppendLine(string.IsNullOrWhiteSpace(result.Response) ? "(empty)" : result.Response);
         sb.AppendLine("```");
     }
+
+    private static string FormatScore(int? value) => value?.ToString() ?? "n/a";
 
     private static string FormatToken(long? value) => value?.ToString() ?? "n/a";
 }

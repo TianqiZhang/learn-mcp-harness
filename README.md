@@ -19,6 +19,7 @@ For each question in `questions.json`, the harness records:
 - latency
 - provider-reported token usage (input/output/total, plus cached/reasoning when available)
 - basic grounding/quality heuristics (keyword coverage, Learn link count, raw-dump detection)
+- hybrid score = 30% heuristic + 70% LLM judge score (fallback to heuristic when judge output is unavailable)
 - winner between the two setups
 
 Artifacts are written to:

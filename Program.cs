@@ -31,6 +31,7 @@ var artifacts = await HarnessRunner.WriteReportAsync(report, outputDirectory);
 
 Console.WriteLine();
 Console.WriteLine("Run complete.");
+Console.WriteLine("Scoring: hybrid = 30% heuristic + 70% LLM judge (fallback to heuristic if judge fails)");
 Console.WriteLine($"Direct wins: {report.DirectWins}, Scripted wins: {report.ScriptedWins}, Ties: {report.Ties}");
 Console.WriteLine($"Direct tokens (in/out/total): {report.DirectInputTokens}/{report.DirectOutputTokens}/{report.DirectTotalTokens}");
 Console.WriteLine($"Scripted tokens (in/out/total): {report.ScriptedInputTokens}/{report.ScriptedOutputTokens}/{report.ScriptedTotalTokens}");

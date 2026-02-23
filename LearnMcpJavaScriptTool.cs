@@ -17,11 +17,14 @@ internal sealed class LearnMcpJavaScriptTool
 
     [Description(
         "Execute JavaScript that orchestrates Microsoft Learn MCP retrieval and returns a compact preprocessing payload for downstream answer generation. " +
+        "JavaScript must be synchronous: do not use async/await, Promises, or setTimeout. " +
         "Use helper functions searchDocs(query), fetchDoc(url), and searchCode(query, language). " +
+        "These helper functions are synchronous and return results directly. " +
         "Helper response schema: { is_error: boolean, text: string, structured_content: object|null }. " +
+        "Common pattern: search multiple queries, fetch high value urls from search results, then narrow down to the most relevant information. " +
         "Return only high-signal extracted evidence (key facts, short snippets, relevant URLs), not a final user-facing answer.")]
     public Task<string> LearnMcpJavascriptAsync(
-        [Description("JavaScript body. Use 'return ...' to return preprocessing output as a string or object.")] string javascript,
+        [Description("Synchronous JavaScript body (no async/await). Use 'return ...' to return preprocessing output as a string or object.")] string javascript,
         [Description("Max MCP tool calls allowed in this script run (1-40). Optional.")] int max_tool_calls = DefaultMaxToolCalls,
         CancellationToken cancellationToken = default)
     {
